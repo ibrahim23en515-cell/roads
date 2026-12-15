@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>اختبار النموذج — مبلط أو ترابي</title>
+<style>
+  body { font-family: Tahoma, Arial, sans-serif; background:#f4f6f8; margin:0; padding:20px; text-align:center; color:#222; }
+  h1 { font-size:22px; margin:10px 0 4px; }
+  p.sub { color:#666; font-size:14px; margin:0 0 20px; }
+  #btn { width:220px; height:220px; border-radius:50%; border:none; font-size:26px; font-weight:bold; color:#fff; background:#1e9e5a; box-shadow:0 6px 18px rgba(0,0,0,.2); }
+  #btn.running { background:#d33c3c; }
+  .card { background:#fff; border-radius:12px; padding:14px; margin:20px auto; max-width:360px; box-shadow:0 2px 8px rgba(0,0,0,.08); }
+  .row { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid #eee; font-size:16px; }
+  .row:last-child { border-bottom:none; }
+  #msg { font-size:14px; color:#555; min-height:20px; }
+  #pred { font-size:44px; font-weight:bold; margin:14px auto 4px; padding:18px; border-radius:16px; max-width:360px; background:#ddd; color:#333; }
+  #pred.paved { background:#2a9d4b; color:#fff; }
+  #pred.dirt { background:#b5651d; color:#fff; }
+  #hist { font-size:14px; color:#555; }
+  .note { font-size:13px; color:#777; max-width:360px; margin:0 auto; line-height:1.7; }
+</style>
+</head>
+<body>
+  <h1>🚗 كشف الطرق المتضررة</h1>
+  <p class="sub">وضع الاختبار: النموذج يقرر كل 5 ثواني</p>
+  <div id="pred">—</div>
+  <div id="hist">آخر 30 ثانية: —</div>
+
+  <button id="btn">ابدأ الرحلة</button>
+  <div id="msg"></div>
+
+  <div class="card">
+    <div class="row"><span>السرعة</span><b id="speed">—</b></div>
+    <div class="row"><span>الاهتزاز</span><b id="vib">—</b></div>
+    <div class="row"><span>دقة الموقع</span><b id="acc">—</b></div>
+    <div class="row"><span>النقاط المسجلة</span><b id="count">0</b></div>
+    <div class="row"><span>النقاط المرسلة</span><b id="sent">0</b></div>
+  </div>
+
+  <p class="note">
+    ضع الموبايل على الحامل وخلّي هذه الصفحة مفتوحة طول الرحلة.<br>
+    لا نسجّل اسمك أو رقمك، فقط الموقع والسرعة والاهتزاز.
+  </p>
+
+<script>
+// ======== ضع هنا رابط Google Apps Script ========
+const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxbzAGbKvhDw3nSqOkCRzUKcaHncFXi0oiQx_G0JfYl-AvPuOQ9HKmQc_hvK9B9gY7K/exec";
+// =================================================
+
+const SEND_EVERY_MS = 10000;   // إرسال كل 10 ثواني
+const MAX_ACCURACY_M = 30;     // تجاهل المواقع غير الدقيقة
+// ===== نموذج الذكاء الاصطناعي (شجرة قرار مدرّبة على بيانات 15/12/2026) =====
+// القاعدة اللي تعلّمها: متوسط الاهتزاز خلال 5 ثواني <= 0.65  => ترابي ، غير ذلك => مبلط
+const VIB_THRESHOLD = 0.65;
+let winVib = [], votes = [];
+function classify(meanVib) { return meanVib <= VIB_THRESHOLD ? "dirt" : "paved"; }
+function showPrediction() {
+  const v = winVib.filter(x => x != null); winVib = [];
+  if (v.length < 3) return;
+  const m = v.reduce((a, b) => a + b, 0) / v.length;
+  const c = classify(m);
+  votes.push(c); if (votes.length > 6) votes.shift();
+  const el = $("pred");
+  el.textContent = c === "dirt" ? "ترابي" : "مبلط";
+  el.className = c === "dirt" ? "dirt" : "paved";
+  const d = votes.filter(x => x === "dirt").length;
+  $("hist").textContent = "آخر " + votes.length * 5 + " ثانية: ترابي " + d + " / مبلط " + (votes.length - d) + "  (اهتزاز " + m.toFixed(2) + ")";
+}
+
+let running = false, watchId = null, tickTimer = null, sendTimer = null, wakeLock = null;
+let lastPos = null, prevPoint = null;
+let accelBuf = [];
+let queue = [];
+let count = 0, sent = 0;
+
+// معرّف عشوائي للجهاز (بدون أي معلومات شخصية)
+function getDeviceId() {
+  let id = null;
+  try { id = localStorage.getItem("road_device_id"); } catch (e) {}
+  if (!id) {
+    id = "D" + Math.random().toString(36).slice(2, 10);
+    try { localStorage.setItem("road_device_id", id); } catch (e) {}
+  }
+  return id;
+}
+const DEVICE_ID = getDeviceId();
+const $ = id => document.getElementById(id);
+
+function haversine(lat1, lon1, lat2, lon2) {
+  const R = 6371000, r = Math.PI / 180;
+  const dLat = (lat2 - lat1) * r, dLon = (lon2 - lon1) * r;
+  const a = Math.sin(dLat/2)**2 + Math.cos(lat1*r)*Math.cos(lat2*r)*Math.sin(dLon/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+function onMotion(e) {
+  const g = e.accelerationIncludingGravity;
+  if (!g || g.x == null) return;
+  // مقدار التسارع الكلي — لا يتأثر باتجاه الموبايل
+  accelBuf.push(Math.sqrt(g.x*g.x + g.y*g.y + g.z*g.z));
+}
+
+function onPosition(p) { lastPos = p; }
+
+function onPosError(err) { $("msg").textContent = "مشكلة بالموقع: " + err.message; }
+
+// كل ثانية: نلخّص الاهتزاز ونحفظ نقطة
+function tick() {
+  const samples = accelBuf; accelBuf = [];
+  if (!lastPos || Date.now() - lastPos.timestamp > 3000) return;
+  const c = lastPos.coords;
+  $("acc").textContent = Math.round(c.accuracy) + " م";
+  if (c.accuracy > MAX_ACCURACY_M) return;
+
+  let vibStd = null, vibMax = null;
+  if (samples.length > 3) {
+    const mean = samples.reduce((a, b) => a + b, 0) / samples.length;
+    vibStd = Math.sqrt(samples.reduce((a, b) => a + (b - mean)**2, 0) / samples.length);
+    vibMax = Math.max(...samples.map(s => Math.abs(s - mean)));
+  }
+
+  let speedKmh = null;
+  if (c.speed != null && !isNaN(c.speed)) {
+    speedKmh = c.speed * 3.6;
+  } else if (prevPoint) {
+    const dt = (lastPos.timestamp - prevPoint.t) / 1000;
+    if (dt > 0) speedKmh = haversine(prevPoint.lat, prevPoint.lon, c.latitude, c.longitude) / dt * 3.6;
+  }
+  prevPoint = { lat: c.latitude, lon: c.longitude, t: lastPos.timestamp };
+
+  queue.push([
+    new Date().toISOString(), DEVICE_ID,
+    +c.latitude.toFixed(6), +c.longitude.toFixed(6),
+    speedKmh == null ? "" : +speedKmh.toFixed(1),
+    Math.round(c.accuracy),
+    vibStd == null ? "" : +vibStd.toFixed(3),
+    vibMax == null ? "" : +vibMax.toFixed(3),
+    samples.length
+  ]);
+  count++;
+  winVib.push(vibStd);
+  if (count % 5 === 0) showPrediction();
+  $("count").textContent = count;
+  $("speed").textContent = speedKmh == null ? "—" : Math.round(speedKmh) + " كم/س";
+  $("vib").textContent = vibStd == null ? "—" : vibStd.toFixed(2);
+}
+
+async function sendQueue() {
+  if (queue.length === 0) return;
+  const batch = queue.splice(0, queue.length);
+  try {
+    await fetch(SCRIPT_URL, {
+      method: "POST", mode: "no-cors",
+      headers: { "Content-Type": "text/plain" },
+      body: JSON.stringify({ rows: batch })
+    });
+    sent += batch.length;
+    $("sent").textContent = sent;
+    $("msg").textContent = "✅ البيانات دا توصل";
+  } catch (e) {
+    queue = batch.concat(queue);   // نرجعها ونحاول بعدين
+    $("msg").textContent = "⚠️ ماكو إنترنت، راح نحاول بعدين";
+  }
+}
+
+async function start() {
+  if (SCRIPT_URL.includes("PASTE_")) { alert("لازم تحط رابط Apps Script بالكود أولاً"); return; }
+  if (!navigator.geolocation) { $("msg").textContent = "هذا الموبايل ما يدعم الموقع"; return; }
+
+  // آيفون يحتاج إذن خاص للحساسات
+  if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+    try {
+      const r = await DeviceMotionEvent.requestPermission();
+      if (r !== "granted") { $("msg").textContent = "لازم توافق على إذن الحركة"; return; }
+    } catch (e) { $("msg").textContent = "ما گدرنا ناخذ إذن الحركة"; return; }
+  }
+
+  window.addEventListener("devicemotion", onMotion);
+  watchId = navigator.geolocation.watchPosition(onPosition, onPosError,
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 });
+  tickTimer = setInterval(tick, 1000);
+  sendTimer = setInterval(sendQueue, SEND_EVERY_MS);
+
+  // نخلي الشاشة شغالة
+  try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+
+  running = true;
+  $("btn").textContent = "إنهاء الرحلة";
+  $("btn").classList.add("running");
+  $("msg").textContent = "جاري التسجيل...";
+}
+
+async function stop() {
+  window.removeEventListener("devicemotion", onMotion);
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  clearInterval(tickTimer); clearInterval(sendTimer);
+  try { if (wakeLock) await wakeLock.release(); } catch (e) {}
+  wakeLock = null; lastPos = null; prevPoint = null; winVib = []; votes = [];
+  await sendQueue();
+  running = false;
+  $("btn").textContent = "ابدأ الرحلة";
+  $("btn").classList.remove("running");
+  $("msg").textContent = "انتهت الرحلة، شكراً لمشاركتك 🙏";
+}
+
+$("btn").addEventListener("click", () => running ? stop() : start());
+
+// إذا رجع للصفحة، نرجع نطلب إبقاء الشاشة شغالة
+document.addEventListener("visibilitychange", async () => {
+  if (running && document.visibilityState === "visible" && "wakeLock" in navigator) {
+    try { wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+  }
+});
+</script>
+</body>
+</html>
