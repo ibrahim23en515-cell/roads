@@ -23,7 +23,7 @@
 </head>
 <body>
   <h1>🚗 كشف الطرق المتضررة</h1>
-  <p class="sub">وضع الاختبار: النموذج يقرر كل 5 ثواني</p>
+  <p class="sub">وضع الاختبار (نموذج v2): يقرر كل 5 ثواني</p>
   <div id="pred">—</div>
   <div id="hist">آخر 30 ثانية: —</div>
 
@@ -50,22 +50,31 @@ const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxbzAGbKvhDw3nSqOkCR
 
 const SEND_EVERY_MS = 10000;   // إرسال كل 10 ثواني
 const MAX_ACCURACY_M = 50;     // تجاهل المواقع غير الدقيقة
-// ===== نموذج الذكاء الاصطناعي (شجرة قرار مدرّبة على بيانات 15/12/2026) =====
-// القاعدة اللي تعلّمها: متوسط الاهتزاز خلال 5 ثواني <= 0.65  => ترابي ، غير ذلك => مبلط
-const VIB_THRESHOLD = 0.65;
-let winVib = [], votes = [];
-function classify(meanVib) { return meanVib <= VIB_THRESHOLD ? "dirt" : "paved"; }
+// ===== نموذج الذكاء الاصطناعي v2 (شجرة قرار، دُرّبت على 161 مقطع: 13 شارع بالموصل + رحلتين مبلط) =====
+// القواعد اللي تعلّمها النموذج:
+//   السرعة > 45.8 كم/س                              => مبلط
+//   السرعة <= 45.8 و الاهتزاز > 1.117                => مبلط
+//   السرعة <= 45.8 و الاهتزاز <= 1.117               => ترابي (ثقة 75%)
+let winVib = [], winSpd = [], votes = [];
+function classify(spd, vib) {
+  if (spd > 45.8) return ["paved", 100];
+  if (vib > 1.117) return ["paved", 100];
+  return ["dirt", 75];
+}
 function showPrediction() {
-  const v = winVib.filter(x => x != null); winVib = [];
-  if (v.length < 3) { $("pred").textContent = "ماكو حساس حركة"; $("pred").className = ""; $("hist").textContent = "تأكد إنك وافقت على إذن الحركة"; return; }
-  const m = v.reduce((a, b) => a + b, 0) / v.length;
-  const c = classify(m);
-  votes.push(c); if (votes.length > 6) votes.shift();
+  const v = winVib.filter(x => x != null), sp = winSpd.filter(x => x != null);
+  winVib = []; winSpd = [];
   const el = $("pred");
-  el.textContent = c === "dirt" ? "ترابي" : "مبلط";
+  if (v.length < 3) { el.textContent = "ماكو حساس حركة"; el.className = ""; $("hist").textContent = "تأكد إنك وافقت على إذن الحركة"; return; }
+  if (sp.length < 2) { el.textContent = "بانتظار GPS"; el.className = ""; $("hist").textContent = "النموذج يحتاج السرعة من الـ GPS"; return; }
+  const m = v.reduce((a, b) => a + b, 0) / v.length;
+  const s = sp.reduce((a, b) => a + b, 0) / sp.length;
+  const [c, conf] = classify(s, m);
+  votes.push(c); if (votes.length > 6) votes.shift();
+  el.textContent = (c === "dirt" ? "ترابي" : "مبلط") + " " + conf + "%";
   el.className = c === "dirt" ? "dirt" : "paved";
   const d = votes.filter(x => x === "dirt").length;
-  $("hist").textContent = "آخر " + votes.length * 5 + " ثانية: ترابي " + d + " / مبلط " + (votes.length - d) + "  (اهتزاز " + m.toFixed(2) + ")";
+  $("hist").textContent = "آخر " + votes.length * 5 + " ثانية: ترابي " + d + " / مبلط " + (votes.length - d) + "  (سرعة " + Math.round(s) + "، اهتزاز " + m.toFixed(2) + ")";
 }
 
 let running = false, watchId = null, tickTimer = null, sendTimer = null, wakeLock = null;
@@ -145,6 +154,7 @@ function tick() {
     samples.length
   ]);
   count++;
+  winSpd.push(speedKmh);
   $("count").textContent = count;
   $("speed").textContent = speedKmh == null ? "—" : Math.round(speedKmh) + " كم/س";
 }
@@ -199,7 +209,7 @@ async function stop() {
   if (watchId !== null) navigator.geolocation.clearWatch(watchId);
   clearInterval(tickTimer); clearInterval(sendTimer);
   try { if (wakeLock) await wakeLock.release(); } catch (e) {}
-  wakeLock = null; lastPos = null; prevPoint = null; winVib = []; votes = []; ticks = 0;
+  wakeLock = null; lastPos = null; prevPoint = null; winVib = []; winSpd = []; votes = []; ticks = 0;
   await sendQueue();
   running = false;
   $("btn").textContent = "ابدأ الرحلة";
